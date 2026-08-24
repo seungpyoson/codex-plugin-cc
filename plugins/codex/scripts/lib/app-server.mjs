@@ -12,6 +12,7 @@ import net from "node:net";
 import process from "node:process";
 import { spawn } from "node:child_process";
 import readline from "node:readline";
+import { stripVTControlCharacters } from "node:util";
 import { parseBrokerEndpoint } from "./broker-endpoint.mjs";
 import { ensureBrokerSession, loadBrokerSession } from "./broker-lifecycle.mjs";
 import { terminateProcessTree } from "./process.mjs";
@@ -63,6 +64,7 @@ class AppServerClientBase {
     this.stderr = "";
     this.closed = false;
     this.exitError = null;
+    this.protocolInitialized = false;
     /** @type {AppServerNotificationHandler | null} */
     this.notificationHandler = null;
     this.lineBuffer = "";
@@ -116,15 +118,19 @@ class AppServerClientBase {
   }
 
   handleLine(line) {
-    if (!line.trim()) {
+    const candidate = stripVTControlCharacters(line).trim();
+    if (!candidate) {
       return;
     }
 
     let message;
     try {
-      message = JSON.parse(line);
+      message = JSON.parse(candidate);
     } catch (error) {
-      this.handleExit(createProtocolError(`Failed to parse codex app-server JSONL: ${error.message}`, { line }));
+      if (this.protocolInitialized && !candidate.startsWith("{") && !candidate.startsWith("[")) {
+        return;
+      }
+      this.handleExit(createProtocolError(`Failed to parse codex app-server JSONL: ${error.message}`, { line: candidate }));
       return;
     }
 
@@ -143,6 +149,9 @@ class AppServerClientBase {
       if (message.error) {
         pending.reject(createProtocolError(message.error.message ?? `codex app-server ${pending.method} failed.`, message.error));
       } else {
+        if (pending.method === "initialize") {
+          this.protocolInitialized = true;
+        }
         pending.resolve(message.result ?? {});
       }
       return;

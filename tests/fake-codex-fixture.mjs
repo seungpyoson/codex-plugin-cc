@@ -288,13 +288,30 @@ rl.on("line", (line) => {
       case "initialize":
         state.capabilities = message.params.capabilities || null;
         saveState(state);
-        send({ id: message.id, result: { userAgent: "fake-codex-app-server" } });
+        if (BEHAVIOR === "pre-init-diagnostic") {
+          process.stdout.write("fatal wrapper diagnostic\\n");
+          setTimeout(() => process.exit(0), 1000).unref();
+        } else if (BEHAVIOR === "ansi-initialize") {
+          process.stdout.write(
+            "\\u001b]0;wrapper\\u001b\\\\\\u001b[32m" +
+              JSON.stringify({ id: message.id, result: { userAgent: "fake-codex-app-server" } }) +
+              "\\u001b[0m\\u001b]0;done\\u0007\\n"
+          );
+          setTimeout(() => process.exit(0), 1000).unref();
+        } else {
+          send({ id: message.id, result: { userAgent: "fake-codex-app-server" } });
+        }
         break;
 
       case "initialized":
         break;
 
       case "account/read":
+        if (BEHAVIOR === "post-init-noise") {
+          process.stdout.write("SUCCESS: The process with PID 123 has been terminated.\\n");
+        } else if (BEHAVIOR === "post-init-malformed-json") {
+          process.stdout.write("{not json}\\n");
+        }
         send({ id: message.id, result: buildAccountReadResult() });
         break;
 
