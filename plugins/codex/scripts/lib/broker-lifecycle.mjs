@@ -149,6 +149,7 @@ export async function ensureBrokerSession(cwd, options = {}) {
 
   const ready = await waitForBrokerEndpoint(endpoint, options.timeoutMs ?? 2000);
   if (!ready) {
+    const logTail = fs.readFileSync(logFile, "utf8").slice(-4096).trim();
     teardownBrokerSession({
       endpoint,
       pidFile,
@@ -157,7 +158,7 @@ export async function ensureBrokerSession(cwd, options = {}) {
       pid: child.pid ?? null,
       killProcess: options.killProcess ?? terminateProcessTree
     });
-    return null;
+    throw new Error(`Failed to start shared Codex broker.${logTail ? `\n${logTail}` : ""}`);
   }
 
   const session = {

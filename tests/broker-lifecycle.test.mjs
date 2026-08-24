@@ -27,12 +27,13 @@ test("failed broker readiness terminates the detached broker", async () => {
   );
 
   try {
-    const session = await ensureBrokerSession(cwd, {
-      scriptPath,
-      timeoutMs: 200
-    });
-
-    assert.equal(session, null);
+    await assert.rejects(
+      ensureBrokerSession(cwd, {
+        scriptPath,
+        timeoutMs: 200
+      }),
+      /failed to start shared Codex broker/i
+    );
     pid = Number(fs.readFileSync(pidPath, "utf8"));
     await new Promise((resolve) => setTimeout(resolve, 50));
     assert.equal(processIsAlive(pid), false);

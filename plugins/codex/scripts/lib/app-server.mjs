@@ -9,9 +9,10 @@
  */
 import fs from "node:fs";
 import net from "node:net";
+import os from "node:os";
+import path from "node:path";
 import process from "node:process";
 import { spawn } from "node:child_process";
-import readline from "node:readline";
 import { parseBrokerEndpoint } from "./broker-endpoint.mjs";
 import { ensureBrokerSession, loadBrokerSession } from "./broker-lifecycle.mjs";
 import { terminateProcessTree } from "./process.mjs";
@@ -22,9 +23,10 @@ const PLUGIN_MANIFEST = JSON.parse(fs.readFileSync(PLUGIN_MANIFEST_URL, "utf8"))
 export const BROKER_ENDPOINT_ENV = "CODEX_COMPANION_APP_SERVER_ENDPOINT";
 export const BROKER_BUSY_RPC_CODE = -32001;
 
-const CHILD_STDIN_GRACE_MS = 1000;
+const CHILD_PROTOCOL_CLOSE_GRACE_MS = 1000;
 const CHILD_TERMINATION_GRACE_MS = 1000;
 const APP_SERVER_INITIALIZE_TIMEOUT_MS = 15000;
+const APP_SERVER_SOCKET_CONNECT_RETRY_MS = 20;
 const BROKER_SOCKET_CLOSE_GRACE_MS = 1000;
 
 /** @type {ClientInfo} */
@@ -67,6 +69,30 @@ function settlesWithin(promise, timeoutMs) {
       resolve(true);
     });
   });
+}
+
+async function connectUnixJsonlSocket(socketPath, terminalCause) {
+  const deadline = Date.now() + APP_SERVER_INITIALIZE_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    const cause = terminalCause();
+    if (cause) {
+      throw cause;
+    }
+    try {
+      return await new Promise((resolve, reject) => {
+        const socket = net.createConnection({ path: socketPath });
+        const onError = (error) => reject(error);
+        socket.once("error", onError);
+        socket.once("connect", () => {
+          socket.off("error", onError);
+          resolve(socket);
+        });
+      });
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, APP_SERVER_SOCKET_CONNECT_RETRY_MS));
+    }
+  }
+  throw createProtocolError("codex app-server did not open the required Unix JSONL transport.");
 }
 
 class AppServerClientBase {
@@ -255,10 +281,12 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
   }
 
   async initialize() {
-    this.proc = spawn("codex", ["app-server"], {
+    this.socketDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "cxc-"));
+    this.socketPath = path.join(this.socketDirectory, "a.sock");
+    this.proc = spawn("codex", ["app-server", "--listen", `unix-jsonl://${this.socketPath}`], {
       cwd: this.cwd,
       env: this.options.env ?? process.env,
-      stdio: ["pipe", "pipe", "pipe"],
+      stdio: ["ignore", "ignore", "pipe"],
       shell: process.platform === "win32" ? (process.env.SHELL || true) : false,
       detached: process.platform !== "win32",
       windowsHide: true
@@ -268,20 +296,10 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
       this.proc.once("close", resolve);
     });
 
-    this.proc.stdout.setEncoding("utf8");
     this.proc.stderr.setEncoding("utf8");
 
     this.proc.stderr.on("data", (chunk) => {
       this.stderr += chunk;
-    });
-    this.proc.stdin.on("error", (error) => {
-      this.transitionToTerminal(error);
-    });
-
-    this.proc.stdout.on("end", () => {
-      if (!this.terminalCause) {
-        this.transitionToTerminal(createProtocolError("codex app-server stdout closed before the connection ended."));
-      }
     });
 
     this.proc.on("error", (error) => {
@@ -299,9 +317,27 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
       this.transitionToTerminal(detail);
     });
 
-    this.readline = readline.createInterface({ input: this.proc.stdout });
-    this.readline.on("line", (line) => {
-      this.handleLine(line);
+    try {
+      this.socket = await connectUnixJsonlSocket(this.socketPath, () => this.terminalCause);
+    } catch (error) {
+      const stderr = this.stderr.trim();
+      throw createProtocolError(
+        `codex app-server failed to open the required Unix JSONL transport.${stderr ? `\n${stderr}` : ""}`,
+        { cause: error.message }
+      );
+    }
+    this.socketClosedPromise = new Promise((resolve) => {
+      this.socket.once("close", resolve);
+    });
+    this.socket.setEncoding("utf8");
+    this.socket.on("data", (chunk) => {
+      this.handleChunk(chunk);
+    });
+    this.socket.on("error", (error) => {
+      this.transitionToTerminal(error);
+    });
+    this.socket.on("close", () => {
+      this.transitionToTerminal(this.terminalCause);
     });
 
     await this.initializeProtocol();
@@ -312,33 +348,40 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
       return this.closePromise;
     }
     this.closePromise = Promise.resolve().then(async () => {
-      if (this.readline) {
-        this.readline.close();
-      }
-
-      if (!this.proc || !this.childExitedPromise) {
-        return;
-      }
-      if (this.proc.exitCode === null && !this.proc.killed) {
-        this.proc.stdin.end();
-      }
-      if (await settlesWithin(this.childExitedPromise, CHILD_STDIN_GRACE_MS)) {
-        return;
-      }
-
       try {
-        terminateProcessTree(this.proc.pid);
-      } catch {
-        // The child may have exited between the grace deadline and termination.
-      }
-      if (!(await settlesWithin(this.childExitedPromise, CHILD_TERMINATION_GRACE_MS))) {
-        try {
-          terminateProcessTree(this.proc.pid, { signal: "SIGKILL" });
-        } catch {
-          // The process tree may have exited during escalation.
+        if (this.socket && !this.socket.destroyed) {
+          this.socket.end();
         }
+        if (this.socketClosedPromise && !(await settlesWithin(this.socketClosedPromise, BROKER_SOCKET_CLOSE_GRACE_MS))) {
+          this.socket.destroy();
+        }
+        if (this.socketClosedPromise) {
+          await this.socketClosedPromise;
+        }
+
+        if (!this.proc || !this.childExitedPromise) {
+          return;
+        }
+        if (await settlesWithin(this.childExitedPromise, CHILD_PROTOCOL_CLOSE_GRACE_MS)) {
+          return;
+        }
+
+        try {
+          terminateProcessTree(this.proc.pid);
+        } catch {
+          // The child may have exited between the grace deadline and termination.
+        }
+        if (!(await settlesWithin(this.childExitedPromise, CHILD_TERMINATION_GRACE_MS))) {
+          try {
+            terminateProcessTree(this.proc.pid, { signal: "SIGKILL" });
+          } catch {
+            // The process tree may have exited during escalation.
+          }
+        }
+        await this.childExitedPromise;
+      } finally {
+        fs.rmSync(this.socketDirectory, { recursive: true, force: true });
       }
-      await this.childExitedPromise;
     });
     this.transitionToTerminal(new Error("codex app-server client is closed."));
     return this.closePromise;
@@ -346,11 +389,11 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
 
   writeMessage(message) {
     const line = `${JSON.stringify(message)}\n`;
-    const stdin = this.proc?.stdin;
-    if (!stdin) {
-      throw new Error("codex app-server stdin is not available.");
+    const socket = this.socket;
+    if (!socket) {
+      throw new Error("codex app-server Unix JSONL socket is not connected.");
     }
-    stdin.write(line);
+    socket.write(line);
   }
 }
 

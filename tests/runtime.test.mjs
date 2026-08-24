@@ -262,7 +262,7 @@ test("Codex death terminates the broker and a later command starts a fresh broke
 test("connection loss before turn/start responds without an unhandled rejection", () => {
   const repo = makeTempDir();
   const binDir = makeTempDir();
-  installFakeCodex(binDir, "broker-fails-then-exit-before-turn-start-response");
+  installFakeCodex(binDir, "exit-before-turn-start-response");
   initGitRepo(repo);
   const env = {
     ...buildEnv(binDir),

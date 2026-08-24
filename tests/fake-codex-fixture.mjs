@@ -11,12 +11,14 @@ export function installFakeCodex(binDir, behavior = "review-ok") {
 const fs = require("node:fs");
 const { spawn } = require("node:child_process");
 const crypto = require("node:crypto");
+const net = require("node:net");
 const path = require("node:path");
 const readline = require("node:readline");
 
 	const STATE_PATH = ${JSON.stringify(statePath)};
 	const BEHAVIOR = ${JSON.stringify(behavior)};
 	const interruptibleTurns = new Map();
+	let protocolOutput = null;
 
 	function loadState() {
 	  if (!fs.existsSync(STATE_PATH)) {
@@ -114,7 +116,7 @@ function buildConfigReadResult() {
 }
 
 function send(message) {
-  process.stdout.write(JSON.stringify(message) + "\\n");
+  protocolOutput.write(JSON.stringify(message) + "\\n");
 }
 
 function nextThread(state, cwd, ephemeral) {
@@ -279,8 +281,23 @@ if (BEHAVIOR === "broker-fails-then-exit-before-turn-start-response" && bootStat
   process.exit(1);
 }
 
-const rl = readline.createInterface({ input: process.stdin });
-rl.on("line", (line) => {
+const listenIndex = args.indexOf("--listen");
+const listenUrl = listenIndex === -1 ? null : args[listenIndex + 1];
+if (BEHAVIOR === "unsupported-unix-jsonl" && listenUrl && listenUrl.startsWith("unix-jsonl://")) {
+  console.error("unsupported --listen URL " + listenUrl);
+  process.exit(2);
+}
+if (!listenUrl || !listenUrl.startsWith("unix-jsonl://")) {
+  console.error("fake codex requires --listen unix-jsonl://PATH");
+  process.exit(2);
+}
+const protocolSocketPath = listenUrl.slice("unix-jsonl://".length);
+if (Buffer.byteLength(protocolSocketPath) >= 104) {
+  console.error("path must be shorter than SUN_LEN");
+  process.exit(1);
+}
+
+function handleProtocolLine(line) {
   if (!line.trim()) {
     return;
   }
@@ -294,14 +311,14 @@ rl.on("line", (line) => {
         state.capabilities = message.params.capabilities || null;
         saveState(state);
         if (BEHAVIOR === "null-on-initialize") {
-          process.stdout.write("null\\n");
+          protocolOutput.write("null\\n");
           setTimeout(() => process.exit(0), 20);
           break;
         }
         if (BEHAVIOR === "malformed-on-initialize") {
           process.on("SIGTERM", () => setTimeout(() => process.exit(0), 100));
           setInterval(() => {}, 1000);
-          process.stdout.write("not-json\\n");
+          protocolOutput.write("not-json\\n");
           break;
         }
         if (BEHAVIOR === "uncooperative-tree-on-initialize") {
@@ -310,7 +327,7 @@ rl.on("line", (line) => {
           saveState(state);
           process.on("SIGTERM", () => {});
           setInterval(() => {}, 1000);
-          process.stdout.write("not-json\\n");
+          protocolOutput.write("not-json\\n");
           break;
         }
         if (BEHAVIOR === "silent-on-initialize") {
@@ -318,17 +335,17 @@ rl.on("line", (line) => {
           setInterval(() => {}, 1000);
           break;
         }
-        if (BEHAVIOR === "stdout-eof-on-initialize") {
+        if (BEHAVIOR === "protocol-eof-on-initialize") {
           process.on("SIGTERM", () => setTimeout(() => process.exit(0), 100));
           setInterval(() => {}, 1000);
-          fs.closeSync(1);
+          protocolOutput.end();
           break;
         }
         send({ id: message.id, result: { userAgent: "fake-codex-app-server" } });
-        if (BEHAVIOR === "stdin-eof-after-initialize") {
+        if (BEHAVIOR === "protocol-close-after-initialize") {
           process.on("SIGTERM", () => setTimeout(() => process.exit(0), 100));
           setInterval(() => {}, 1000);
-          fs.closeSync(0);
+          protocolOutput.destroy();
         }
         if (BEHAVIOR === "exit-after-initialize") {
           setTimeout(() => process.exit(0), 20);
@@ -692,12 +709,24 @@ rl.on("line", (line) => {
   } catch (error) {
     send({ id: message.id, error: { code: -32000, message: error.message } });
   }
+}
+
+const protocolServer = net.createServer((socket) => {
+  protocolServer.close();
+  protocolOutput = socket;
+  const rl = readline.createInterface({ input: socket });
+  rl.on("line", handleProtocolLine);
+  rl.on("close", () => {
+    if (BEHAVIOR === "slow-clean-exit") {
+      setTimeout(() => process.exit(0), 250);
+    }
+  });
 });
-rl.on("close", () => {
-  if (BEHAVIOR === "slow-clean-exit") {
-    setTimeout(() => process.exit(0), 250);
-  }
+protocolServer.on("error", (error) => {
+  console.error(error.message);
+  process.exit(1);
 });
+protocolServer.listen(protocolSocketPath);
 `;
   writeExecutable(scriptPath, source);
 

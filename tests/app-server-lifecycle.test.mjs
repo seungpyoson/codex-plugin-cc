@@ -64,9 +64,9 @@ test("a JSON null protocol line rejects initialization instead of crashing the h
 });
 
 test("protocol EOF rejects initialization and reaps the live child", { skip: process.platform === "win32" }, async () => {
-  const binDir = makeTempDir("codex-plugin-stdout-eof-");
+  const binDir = makeTempDir("codex-plugin-protocol-eof-");
   const statePath = path.join(binDir, "fake-codex-state.json");
-  installFakeCodex(binDir, "stdout-eof-on-initialize");
+  installFakeCodex(binDir, "protocol-eof-on-initialize");
   let pid = null;
 
   try {
@@ -75,7 +75,7 @@ test("protocol EOF rejects initialization and reaps the live child", { skip: pro
         disableBroker: true,
         env: buildEnv(binDir)
       }),
-      2000
+      3000
     );
     pid = JSON.parse(fs.readFileSync(statePath, "utf8")).pid;
 
@@ -89,9 +89,9 @@ test("protocol EOF rejects initialization and reaps the live child", { skip: pro
   }
 });
 
-test("a broken app-server stdin becomes the single terminal cause", { skip: process.platform === "win32" }, async () => {
-  const binDir = makeTempDir("codex-plugin-stdin-eof-");
-  installFakeCodex(binDir, "stdin-eof-after-initialize");
+test("a closed app-server protocol socket becomes the single terminal cause", { skip: process.platform === "win32" }, async () => {
+  const binDir = makeTempDir("codex-plugin-protocol-close-");
+  installFakeCodex(binDir, "protocol-close-after-initialize");
   const client = await CodexAppServerClient.connect(binDir, {
     disableBroker: true,
     env: buildEnv(binDir)
@@ -100,7 +100,7 @@ test("a broken app-server stdin becomes the single terminal cause", { skip: proc
   try {
     const outcome = await settleWithin(client.terminalPromise, 2000);
     assert.equal(outcome.status, "fulfilled");
-    assert.match(client.terminalCause.message, /EPIPE|broken pipe|write/i);
+    assert.match(client.terminalCause.message, /connection closed|EPIPE|broken pipe|write/i);
     assert.throws(() => client.request("account/read", {}), (error) => error === client.terminalCause);
   } finally {
     await client.close();
